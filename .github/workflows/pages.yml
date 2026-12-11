@@ -1,0 +1,101 @@
+name: SH4 production Pages
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Approved release tag (for example v1.0.0)
+        type: string
+        required: true
+      revision:
+        description: Full SHA of the approved source commit
+        type: string
+        required: true
+permissions:
+  contents: read
+  actions: read
+  pages: write
+  id-token: write
+concurrency:
+  group: sh4-production-pages
+  cancel-in-progress: false
+jobs:
+  deploy:
+    if: github.repository == 'sh4-manager/sh4-manager.github.io' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: iscishda0107-creator/sh4-manager
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+          path: source
+      - name: Verify the approved source
+        working-directory: source
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          REVISION: ${{ inputs.revision }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[1-9][0-9]*\.[0-9]+\.[0-9]+$ ]]
+          [[ "$REVISION" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")" == "$REVISION" ]]
+          git merge-base --is-ancestor "$REVISION" HEAD
+          git checkout --detach "$REVISION"
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: source/package-lock.json
+      - name: Test and build the release
+        working-directory: source
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          REVISION: ${{ inputs.revision }}
+          DEPLOY_CONFIG: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          npm ci
+          npm test
+          npm run build
+          node scripts/stamp-release.mjs "$RELEASE_TAG"
+          node ../prepare-root.mjs site
+          python3 prepare_models.py
+          printf '%s\n' "$REVISION" > site/revision.txt
+          printf '%s\n' "$DEPLOY_CONFIG" > site/deployment.txt
+      - uses: actions/configure-pages@v6.0.0
+      - uses: actions/upload-pages-artifact@v5.0.0
+        with:
+          path: source/site
+      - name: Wait for the Pages artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for attempt in {1..12}; do
+            endpoint="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=github-pages"
+            if gh api "$endpoint" --jq '.total_count > 0' | grep -qx true; then
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::GitHub did not list the uploaded Pages artifact."
+          exit 1
+      - id: deployment
+        uses: actions/deploy-pages@v5.0.1
+      - name: Verify production Pages and the PWA
+        env:
+          PUBLISHED_URL: ${{ steps.deployment.outputs.page_url }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          REVISION: ${{ inputs.revision }}
+          DEPLOY_CONFIG: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          expected='https://sh4-manager.github.io/'
+          [[ "${PUBLISHED_URL%/}/" == "$expected" ]]
+          node verify-root.mjs "$REVISION" "${RELEASE_TAG#v}" "$DEPLOY_CONFIG"
